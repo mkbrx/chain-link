@@ -50,6 +50,18 @@ Restart Claude Code to pick up the skills.
 
 The default topic is the current branch. On `main`, or outside git, the skill asks you for one.
 
+## Hooks
+
+`/autosave` registers these hooks for its session when you first run it. They do nothing while autosave is off.
+
+| Event | Script | What it does |
+|---|---|---|
+| `UserPromptSubmit` | `on-prompt.sh` | Records when you last sent a prompt |
+| `Stop` (async rewake) | `on-stop.sh` | After 270s with no activity, wakes Claude to run `/checkpoint` |
+| `PreCompact` | `on-precompact.sh` | Has the compaction summary keep a section listing any unsaved conclusions |
+| `PostCompact` (async rewake) | `on-compact.sh` | Wakes Claude to save that section, then run `/checkpoint resume` |
+| `SessionStart` (optional, in `settings.json`) | `session-start.sh` | Loads the topic's saved index into each new session |
+
 ## Configuration
 
 | Variable | Default | Purpose |
