@@ -205,9 +205,31 @@ Every DEP line marks X as affected. Propagation is transitive and safe against c
   - Writes `precompact.<sid>` (epoch seconds) and always exits 0: it must never block compaction.
 - **`on-compact.sh`** consumes `precompact.<sid>`. With the marker it wakes even when the topic has no milestone, and the message is `AUTOSAVE: context compacted (<trigger>). If the summary's "Unsaved conclusions for <topic>" section lists any, save them now with /checkpoint <topic> (trigger: compact). Then run /checkpoint resume <topic>.` Without it, R7 applies unchanged.
 - **Trigger `compact`:** a milestone saved from the summary section. The CLI doesn't validate trigger values, so no CLI change. Before writing, Claude re-reads the cited lines, because fingerprints are taken at write time and must vouch for what the conclusion says.
+
+### R9. Compaction hooks are wired by the installer (hooks, skills; 2026-12-24)
+Overrides "registered by the autosave skill" in R7 and R8. The scripts and their behaviour are unchanged.
+- **Why:** frontmatter hooks exist only after `/autosave` is invoked and are removed on exit, `/clear` and `/resume`, while `mode.<sid>` survives a resume. A compaction in a resumed session then checkpointed nothing. Hooks in the user settings are present in every session.
+- **Not in both places:** Claude Code dedupes a handler repeated across settings files, but a skill's copy stays separate, so a hook present in both the frontmatter and the settings runs twice. `on-precompact.sh` and `on-compact.sh` are therefore absent from `../autosave/SKILL.md`. The idle hooks (`on-prompt.sh`, `on-stop.sh`) stay in the frontmatter.
+- **`bin/wire-hooks <install|uninstall|status> [--config-dir D] [--settings F]`** (Python, standard library, `-I`): edits `<config dir>/settings.json`, where the config dir is `$CLAUDE_CONFIG_DIR` or `~/.claude`.
+  - Managed entries, each `{"type":"command","command":…}` in a matcher group with no matcher, so manual and auto compaction both fire:
+
+    | Event | Script | Extra fields |
+    |---|---|---|
+    | `SessionStart` | `session-start.sh` | `timeout: 10` |
+    | `PreCompact` | `on-precompact.sh` | `timeout: 5` |
+    | `PostCompact` | `on-compact.sh` | `asyncRewake: true`, `timeout: 10` |
+  - The command is `$HOME/.claude/skills/checkpoint/bin/<script>` for the default config dir, and the shell-quoted absolute path otherwise.
+  - An entry is "ours" when its command contains `/skills/checkpoint/bin/<script>`. `install` leaves an event alone when it holds exactly one of ours equal to the wanted entry; otherwise it removes ours and appends a fresh group. Other keys, events and hooks are kept.
+  - `uninstall` removes ours and prunes groups, events and the `hooks` key that become empty.
+  - `status` prints `wired` (exit 0) or `MISSING <events>` (exit 1).
+  - Invalid JSON or an unexpected `hooks` shape: exit 2, file untouched. Writes are atomic, go through a symlinked settings file, keep its mode, and leave the previous file as `settings.json.bak`.
+- **`install.sh`** (repo root, POSIX `sh`): symlinks `skills/checkpoint` and `skills/autosave` into `<config dir>/skills`, then runs `wire-hooks install`. A symlink to another checkout is repointed; a real file or directory at a destination aborts before anything changes. `--uninstall` runs `wire-hooks uninstall`, then removes only the symlinks that point into this checkout.
+- **`../autosave/SKILL.md`** shows `wire-hooks status`. When it is not `wired`, turning autosave on says so and names `install.sh`.
+- **Tests:** `tests/test_install.sh` runs `install.sh` against temp config dirs.
+
 ## Test command
 ```
-cd ~/.claude/skills/checkpoint && /usr/bin/python3 -m unittest discover -s tests -t . -v && sh tests/test_hooks.sh
+cd ~/.claude/skills/checkpoint && /usr/bin/python3 -m unittest discover -s tests -t . -v && sh tests/test_hooks.sh && sh tests/test_install.sh
 ```
 Tests run without `-I` because `-I` drops the working directory from `sys.path`, so `tests` and `aimem` can't be imported. Runtime entry points (`bin/aimem` and the hooks) still use `-I`.
 `test_hooks.sh` sets `AI_MEMORY_IDLE_SECONDS=1` and a temp `AI_MEMORY_ROOT`, then feeds the hooks fake stdin JSON.
@@ -218,7 +240,7 @@ Tests run without `-I` because `-I` drops the working directory from `sys.path`,
 - **Re-verify:** only when the current model or effort is stronger.
 - **Expiry:** 90 days, renewed only by re-verification.
 - **Store:** `~/.ai-memory`.
-- **Session-start hook:** in the global settings.
+- **Session-start and compaction hooks:** in the global settings, wired by `install.sh` (R9).
 - **Dependencies:** standard library only.
 - **Writer:** the main agent writes the store. Subagents report their findings back.
 
