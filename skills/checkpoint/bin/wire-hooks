@@ -1,0 +1,222 @@
+#!/usr/bin/python3 -I
+"""wire-hooks: adds, removes or checks the checkpoint hooks in a Claude Code settings.json.
+
+Hooks declared in a skill's frontmatter exist only after the skill is invoked and
+are dropped on exit, /clear and /resume. The session-start and compaction hooks
+must fire in every session, so install.sh uses this to put them in the user
+settings instead. Every hook does nothing while autosave is off.
+"""
+import argparse
+import json
+import os
+import shlex
+import shutil
+import sys
+import tempfile
+
+BIN_SUFFIX = "/skills/checkpoint/bin/"
+
+# (event, script, fields besides type and command). The compaction entries carry
+# no matcher, so they fire for both manual (/compact) and auto compaction.
+HOOKS = (
+    ("SessionStart", "session-start.sh", {"timeout": 10}),
+    ("PreCompact", "on-precompact.sh", {"timeout": 5}),
+    ("PostCompact", "on-compact.sh", {"asyncRewake": True, "timeout": 10}),
+)
+
+
+def fail(msg):
+    """Exits 2 with the problem named, leaving the settings file untouched."""
+    print("wire-hooks: %s" % msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def default_config_dir():
+    """Returns the Claude Code config dir: $CLAUDE_CONFIG_DIR, else ~/.claude."""
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+
+
+def command_for(config_dir, script):
+    """Returns the hook command for a script: $HOME-relative under ~/.claude, else absolute and quoted."""
+    home_default = os.path.join(os.path.expanduser("~"), ".claude")
+    if os.path.abspath(config_dir) == os.path.abspath(home_default):
+        return "$HOME/.claude" + BIN_SUFFIX + script
+    return shlex.quote(os.path.abspath(config_dir) + BIN_SUFFIX + script)
+
+
+def wanted_specs(config_dir):
+    """Returns [(event, script, hook entry)] for every hook this tool manages."""
+    specs = []
+    for event, script, extra in HOOKS:
+        spec = {"type": "command", "command": command_for(config_dir, script)}
+        spec.update(extra)
+        specs.append((event, script, spec))
+    return specs
+
+
+def load_settings(path):
+    """Reads settings.json as a dict ({} when missing or empty); fails on anything else."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return {}
+    if not text.strip():
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        fail("%s is not valid JSON (%s); fix it and rerun" % (path, e))
+    if not isinstance(data, dict):
+        fail("%s does not hold a JSON object" % path)
+    return data
+
+
+def event_groups(settings, event):
+    """Returns the matcher groups of an event, failing when the hooks section has an unexpected shape."""
+    hooks = settings.get("hooks", {})
+    if not isinstance(hooks, dict):
+        fail('"hooks" is not an object')
+    groups = hooks.get(event, [])
+    if not isinstance(groups, list):
+        fail('"hooks.%s" is not an array' % event)
+    for group in groups:
+        if not isinstance(group, dict) or not isinstance(group.get("hooks", []), list):
+            fail('"hooks.%s" holds a malformed matcher group' % event)
+    return groups
+
+
+def is_ours(hook, script):
+    """Tells whether a hook entry runs the given checkpoint script, whatever path prefix it uses."""
+    return isinstance(hook, dict) and (BIN_SUFFIX + script) in str(hook.get("command", ""))
+
+
+def find_ours(settings, event, script):
+    """Returns every entry of an event that runs the given script."""
+    return [h for g in event_groups(settings, event) for h in g.get("hooks", []) if is_ours(h, script)]
+
+
+def remove_ours(settings, event, script):
+    """Deletes the script's entries from an event, pruning containers that become empty; returns the count."""
+    groups = event_groups(settings, event)
+    removed = 0
+    kept_groups = []
+    for group in groups:
+        entries = group.get("hooks", [])
+        kept = [h for h in entries if not is_ours(h, script)]
+        removed += len(entries) - len(kept)
+        if kept or len(kept) == len(entries):
+            if len(kept) != len(entries):
+                group["hooks"] = kept
+            kept_groups.append(group)
+    if not removed:
+        return 0
+    if kept_groups:
+        settings["hooks"][event] = kept_groups
+    else:
+        del settings["hooks"][event]
+    if not settings["hooks"]:
+        del settings["hooks"]
+    return removed
+
+
+def wire(settings, specs):
+    """Makes each managed hook appear exactly once with the wanted fields; returns the events changed."""
+    changed = []
+    for event, script, spec in specs:
+        if find_ours(settings, event, script) == [spec]:
+            continue
+        remove_ours(settings, event, script)
+        settings.setdefault("hooks", {}).setdefault(event, []).append({"hooks": [spec]})
+        changed.append(event)
+    return changed
+
+
+def unwire(settings):
+    """Removes every managed hook; returns the events changed."""
+    return [event for event, script, _ in HOOKS if remove_ours(settings, event, script)]
+
+
+def missing(settings, specs):
+    """Returns the events whose managed hook is absent or differs from the wanted entry."""
+    return [event for event, script, spec in specs if find_ours(settings, event, script) != [spec]]
+
+
+def save_settings(path, settings):
+    """Writes settings.json atomically through any symlink, keeping a .bak of the previous file."""
+    target = os.path.realpath(path)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    mode = 0o600
+    if os.path.exists(target):
+        mode = os.stat(target).st_mode & 0o777
+        shutil.copy2(target, target + ".bak")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".settings.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def run_install(path, specs):
+    """Wires the hooks into the settings file and reports what changed."""
+    settings = load_settings(path)
+    changed = wire(settings, specs)
+    if not changed:
+        print("hooks: already wired in %s" % path)
+        return 0
+    save_settings(path, settings)
+    print("hooks: wired %s in %s" % (", ".join(changed), path))
+    return 0
+
+
+def run_uninstall(path):
+    """Removes the hooks from the settings file and reports what changed."""
+    settings = load_settings(path)
+    changed = unwire(settings)
+    if not changed:
+        print("hooks: none wired in %s" % path)
+        return 0
+    save_settings(path, settings)
+    print("hooks: removed %s from %s" % (", ".join(changed), path))
+    return 0
+
+
+def run_status(path, specs):
+    """Prints "wired" (exit 0) or "MISSING <events>" (exit 1) for the settings file."""
+    absent = missing(load_settings(path), specs)
+    if absent:
+        print("MISSING %s" % ", ".join(absent))
+        return 1
+    print("wired")
+    return 0
+
+
+def parse_args(argv):
+    """Parses the command line."""
+    p = argparse.ArgumentParser(prog="wire-hooks", description=__doc__.splitlines()[0])
+    p.add_argument("action", choices=("install", "uninstall", "status"))
+    p.add_argument("--config-dir", default=default_config_dir(),
+                   help="Claude Code config dir (default: $CLAUDE_CONFIG_DIR or ~/.claude)")
+    p.add_argument("--settings", help="settings file to edit (default: <config-dir>/settings.json)")
+    return p.parse_args(argv)
+
+
+def main(argv):
+    """Runs the requested action and returns its exit code."""
+    args = parse_args(argv)
+    path = args.settings or os.path.join(args.config_dir, "settings.json")
+    if args.action == "uninstall":
+        return run_uninstall(path)
+    specs = wanted_specs(args.config_dir)
+    if args.action == "status":
+        return run_status(path, specs)
+    return run_install(path, specs)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
