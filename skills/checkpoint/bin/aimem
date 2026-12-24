@@ -1,0 +1,225 @@
+#!/usr/bin/python3 -I
+"""aimem: command-line front end to the ai-memory store (see CONTRACT.md)."""
+import argparse
+import dataclasses
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+from aimem import store  # noqa: E402
+from aimem import types as T  # noqa: E402
+
+
+def fail(msg):
+    """Bad input is always exit 2 with the problem named, so callers can show it verbatim."""
+    print("aimem: %s" % msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def _project_topic(args):
+    """Every subcommand but `topic` needs both; centralised so the error text is uniform."""
+    return store.project_slug(args.cwd), store.slugify(args.topic)
+
+
+def cmd_topic(args):
+    """Tell the skill which topic applies, or ask it to prompt the user (exit 3)."""
+    project = store.project_slug(args.cwd)
+    if args.record and not store._sid(args.session_id):
+        fail("--record requires --session-id")
+    topic = store.resolve_topic(args.cwd, args.arg, args.session_id)
+    if topic is None:
+        print("ASK\t%s" % project)
+        return 3
+    if args.record:
+        store.record_topic(args.cwd, args.session_id, topic)
+    print("%s\t%s" % (project, topic))
+    return 0
+
+
+def _read_stdin_json():
+    """Parse the milestone payload, failing with exit 2 on anything not shaped like the contract."""
+    try:
+        data = json.loads(sys.stdin.read())
+    except ValueError as e:
+        fail("stdin is not valid JSON: %s" % e)
+    if not isinstance(data, dict) or not isinstance(data.get("conclusions"), list):
+        fail("stdin JSON must be an object with a 'conclusions' list")
+    return data
+
+
+def _sub_producer(transcript, session_id, agent, fallback):
+    """Subagent conclusions get their own served model/effort when their transcript exists."""
+    if not agent or agent == "main":
+        return fallback
+    path = os.path.join(os.path.dirname(transcript), session_id, "subagents", "agent-%s.jsonl" % agent)
+    if os.path.exists(path):
+        return store.producer_from_transcript(path, agent=agent)
+    return T.Producer(fallback.served, fallback.requested, fallback.effort, agent)
+
+
+def _resolve_sources(sources, cwd):
+    """File refs are stored repo-relative (so other checkouts fingerprint their own copy) and file
+    and query sources get a real fingerprint when the caller gave none; freshness skips fp "none"."""
+    from aimem import fresh
+    from aimem import paths
+    out = []
+    for s in sources:
+        if s.kind == "file":
+            s = dataclasses.replace(s, ref=paths.to_stored_ref(s.ref, cwd))
+        if s.kind in ("file", "query") and s.fp in ("", "none", None):
+            s = dataclasses.replace(s, fp=fresh.fingerprint(s, cwd))
+        out.append(s)
+    return out
+
+
+def _build_conclusion(d, ms_producer, args, now):
+    """Turn one stdin conclusion into a Conclusion, validating the minimum required fields."""
+    try:
+        kind = d["kind"]
+        title = d["title"]
+        body = d["body"]
+    except (KeyError, TypeError):
+        fail("each conclusion needs title, kind and body")
+    if kind not in ("finding", "decision") or not isinstance(body, dict):
+        fail("conclusion kind must be finding|decision and body an object")
+    if d.get("producer"):
+        prod = T.Producer(**{k: v for k, v in d["producer"].items() if k in T.Producer.__dataclass_fields__})
+    else:
+        prod = _sub_producer(args.transcript, args.session_id, d.get("agent"), ms_producer)
+    try:
+        sources = [T.Source(**s) for s in d.get("sources", [])]
+    except TypeError as e:
+        fail("bad source: %s" % e)
+    sources = _resolve_sources(sources, args.cwd)
+    return T.Conclusion(
+        id=store.new_id("C"), title=title, kind=kind, body=body, sources=sources, producer=prod,
+        keywords=d.get("keywords", []), depends_on=d.get("depends_on", []),
+        supersedes=d.get("supersedes", []), created=now,
+    )
+
+
+def _session_info(args):
+    """Record where the milestone was made so it can be traced back to a commit."""
+    return {
+        "id": getattr(args, "session_id", ""), "cwd": args.cwd,
+        "root": store.paths.repo_root(args.cwd) or "",
+        "branch": store._git(args.cwd, "branch", "--show-current"),
+        "head": store._git(args.cwd, "rev-parse", "HEAD"),
+    }
+
+
+def cmd_write(args):
+    """Persist a milestone; ids, prev and timestamps are assigned here, never by the caller."""
+    data = _read_stdin_json()
+    project, topic = _project_topic(args)
+    if not topic:
+        fail("--topic is empty after slugging")
+    prod = store.producer_from_transcript(args.transcript)
+    now = store.now_iso()
+    m = T.Milestone(
+        id=store.new_id("M"), prev=store.latest_milestone_id(project, topic), topic=topic,
+        project=project, trigger=args.trigger, session=_session_info(args), producer=prod,
+        keywords=data.get("keywords", []), summary=data.get("summary", ""),
+        conclusions=[_build_conclusion(c, prod, args, now) for c in data["conclusions"]], created=now,
+    )
+    path = store.write_milestone(m)
+    if args.session_id:
+        store.mark_checkpointed(args.session_id)
+    print(path)
+    return 0
+
+
+def cmd_ack(args):
+    """Record an explicit "nothing new to save" so the idle hook stops asking."""
+    store.mark_checkpointed(args.session_id)
+    print("acked")
+    return 0
+
+
+def cmd_head(args):
+    """Print the index, rebuilding only when absent so reads stay cheap."""
+    project, topic = _project_topic(args)
+    path = store.topic_dir(project, topic) / "HEAD.md"
+    if not path.exists():
+        path = store.rebuild_head(project, topic)
+    sys.stdout.write(path.read_text(encoding="utf-8"))
+    return 0
+
+
+def cmd_stale(args):
+    """Delegate to the freshness module; imported lazily so other commands work without it."""
+    from aimem import fresh
+    project, topic = _project_topic(args)
+    cur = None
+    if args.current_model or args.current_effort:
+        cur = T.Producer(served=args.current_model or "unknown", effort=args.current_effort or "unknown")
+    for line in fresh.report(project, topic, args.cwd, cur):
+        print(line)
+    return 0
+
+
+def cmd_verify(args):
+    """Re-issue conclusions with fresh fingerprints, superseding the old ones, to renew expiry."""
+    from aimem import fresh
+    project, topic = _project_topic(args)
+    wanted = [i for i in args.ids.split(",") if i]
+    if not wanted:
+        fail("--ids is empty")
+    live = {c.id: c for c, _ in store.live_conclusions(project, topic)}
+    missing = [i for i in wanted if i not in live]
+    if missing:
+        fail("not live in %s/%s: %s" % (project, topic, ", ".join(missing)))
+    prod = store.producer_from_transcript(args.transcript)
+    now = store.now_iso()
+    new = []
+    for cid in wanted:
+        old = live[cid]
+        srcs = [dataclasses.replace(s, fp=fresh.fingerprint(s, args.cwd)) for s in old.sources]
+        new.append(dataclasses.replace(
+            old, id=store.new_id("C"), sources=srcs, supersedes=[cid], created=now,
+            verified=now, verified_by=prod))
+    m = T.Milestone(
+        id=store.new_id("M"), prev=store.latest_milestone_id(project, topic), topic=topic,
+        project=project, trigger="manual", session=_session_info(args), producer=prod,
+        keywords=[], summary="verified %s" % ", ".join(wanted), conclusions=new, created=now)
+    print(store.write_milestone(m))
+    return 0
+
+
+def build_parser():
+    """One subparser per contract subcommand; argparse itself exits 2 on missing arguments."""
+    ap = argparse.ArgumentParser(prog="aimem")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, *opts):
+        p = sub.add_parser(name)
+        p.add_argument("--cwd", required=True)
+        for o, kw in opts:
+            p.add_argument(o, **kw)
+        p.set_defaults(fn=fn)
+        return p
+
+    req = {"required": True}
+    add("topic", cmd_topic, ("--arg", {"default": None}), ("--session-id", {"default": ""}),
+        ("--record", {"action": "store_true"}))
+    add("ack", cmd_ack, ("--session-id", req))
+    add("write", cmd_write, ("--topic", req), ("--trigger", req), ("--session-id", req), ("--transcript", req))
+    add("head", cmd_head, ("--topic", req))
+    add("stale", cmd_stale, ("--topic", req), ("--current-model", {}), ("--current-effort", {}))
+    add("verify", cmd_verify, ("--topic", req), ("--ids", req), ("--transcript", req))
+    return ap
+
+
+def main(argv=None):
+    """Dispatch; store errors that escape become exit 2 rather than a traceback."""
+    args = build_parser().parse_args(argv)
+    try:
+        return args.fn(args)
+    except (OSError, ValueError) as e:
+        fail(str(e))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
